@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Single-Server Queue Simulator</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--ink:#1c2330;--muted:#677084;--line:#dde1e8;--accent:#2457d6;--accent-soft:#e6edfc;--busy:#d9701a;--idle:#2c8a57;--s2:#8a3fb8}
+@media (prefers-color-scheme:dark){:root{--bg:#12151b;--card:#1a1f28;--ink:#e6e9ef;--muted:#9aa3b5;--line:#2c3340;--accent:#7aa2ff;--accent-soft:#223052;--busy:#f09a4a;--idle:#55c088;--s2:#c88af0}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+main{max-width:1200px;margin:0 auto;padding:20px}
+h1{margin:0 0 4px;font-size:1.6rem}
+h2{margin:0 0 10px;font-size:1.02rem}
+.sub{margin:0 0 16px;color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;min-width:0}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.grid .card{margin:0}.grid{margin-bottom:14px}
+label{display:block;font-size:.8rem;color:var(--muted);margin-bottom:3px}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px;max-width:100%}
+input,select{width:100%}
+button{cursor:pointer}button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--card);font-weight:600}
+.fields{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));align-items:start}
+.dist{display:grid;gap:6px}.pair{display:flex;gap:6px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.row input[type=range]{flex:1;min-width:160px;padding:0}
+.row select{width:auto}
+.error{color:#d33;font-weight:600}
+.stage{display:flex;gap:18px;align-items:center;flex-wrap:wrap;min-height:90px}
+.queue{flex:1;min-width:220px;display:flex;flex-direction:row-reverse;flex-wrap:wrap;gap:6px;border:1px dashed var(--line);border-radius:8px;padding:10px;min-height:60px;align-items:center}
+.dot{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;background:var(--accent-soft);border:2px solid var(--accent);font-size:.75rem;font-weight:700}
+.server{border:2px solid var(--idle);border-radius:10px;padding:8px 14px;min-width:130px;text-align:center}
+.server.busy{border-color:var(--busy)}
+.server b{display:block}.server .dot{margin:6px auto 0}.server .free{height:44px;display:grid;place-items:center;color:var(--idle)}
+.clock{font-size:1.6rem;font-weight:700;font-variant-numeric:tabular-nums}
+.scroll{overflow:auto;max-height:320px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:.86rem}
+th,td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;white-space:nowrap}
+th{position:sticky;top:0;background:var(--card);color:var(--muted);font-weight:600}
+tr.current,tr.next{background:var(--accent-soft)}
+.empty{color:var(--muted);font-style:italic}
+ul.log{margin:0;padding-left:18px}
+svg{width:100%;height:auto;display:block}
+svg text{fill:var(--muted);font-size:11px}
+details summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body>
+<script>
+/* Discrete-event queueing engine (event-scheduling / time-advance algorithm). */
+const MAX_EVENTS = 20000, MAX_QUEUE = 2000;
+
+function makeRng(seed) {                       // mulberry32: small seeded generator
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const round4 = x => Math.round(x * 10000) / 10000;
+
+function parseNumbers(text) {
+  const parts = String(text).split(/[\s,;]+/).filter(Boolean).map(Number);
+  if (!parts.length || parts.some(v => !Number.isFinite(v) || v < 0))
+    throw new Error('Enter a list of non-negative numbers, separated by commas.');
+  return parts;
+}
+
+/* spec = {type, text, mean, lo, hi}. Returns a function giving the next value, or null when a list runs out. */
+function makeSampler(spec, rng, label) {
+  const fail = msg => { throw new Error(label + ': ' + msg); };
+  if (spec.type === 'constant') {
+    const v = Number(spec.mean);
+    if (!(v > 0)) fail('the value must be greater than 0.');
+    return () => v;
+  }
+  if (spec.type === 'exponential') {
+    const m = Number(spec.mean);
+    if (!(m > 0)) fail('the mean must be greater than 0.');
+    return () => round4(-m * Math.log(1 - rng()));
+  }
+  if (spec.type === 'uniform' || spec.type === 'uniformInt') {
+    const lo = Number(spec.lo), hi = Number(spec.hi);
+    if (!(lo >= 0 && hi >= lo && hi > 0)) fail('need 0 ≤ min ≤ max, with max > 0.');
+    if (spec.type === 'uniform') return () => round4(lo + (hi - lo) * rng());
+    if (!Number.isInteger(lo) || !Number.isInteger(hi)) fail('min and max must be whole numbers.');
+    return () => lo + Math.floor(rng() * (hi - lo + 1));
+  }
+  if (spec.type === 'table') {
+    const rows = String(spec.text).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean)
+      .map(s => s.split(':').map(Number));
+    if (!rows.length || rows.some(r => r.length !== 2 || !(r[0] >= 0) || !(r[1] >= 0)))
+      fail('write the table as value:probability pairs, e.g. 1:0.25, 2:0.75');
+    const total = rows.reduce((s, r) => s + r[1], 0);
+    if (Math.abs(total - 1) > 1e-6) fail('probabilities add to ' + round4(total) + ', not 1.');
+    if (!rows.some(r => r[0] > 0 && r[1] > 0)) fail('at least one value must be greater than 0.');
+    return () => {
+      const u = rng(); let c = 0;
+      for (const [v, p] of rows) { c += p; if (u < c) return v; }
+      return rows[rows.length - 1][0];
+    };
+  }
+  if (spec.type === 'list') {
+    let list;
+    try { list = parseNumbers(spec.text); } catch (e) { fail(e.message); }
+    let i = 0;
+    return () => (i < list.length ? list[i++] : null);
+  }
+  fail('unknown distribution.');
+}
+
+/*
+ cfg = { arrival: spec, servers: [{id, name, spec}], discipline: 'FIFO'|'LIFO',
+         pick: 'first'|'longestIdle'|'random', stopType: 'time'|'departures', stopValue, seed, threshold }
+*/
+function simulate(cfg) {
+  const seed = Number(cfg.seed) || 1;
+  const arrivalGen = makeSampler(cfg.arrival, makeRng(seed), 'Interarrival time');
+  const serviceGen = cfg.servers.map((s, i) =>
+    makeSampler(s.spec, makeRng(seed + 7919 * (i + 1)), s.name + ' service time'));
+  const pickRng = makeRng(seed + 104729);
+  const stopValue = Number(cfg.stopValue);
+  if (!(stopValue > 0)) throw new Error('The stopping value must be greater than 0.');
+  const byTime = cfg.stopType === 'time';
+
+  let clock = 0, nextId = 1;
+  const fel = [], queue = [], customers = [], snapshots = [];
+  const servers = cfg.servers.map(s => ({ id: s.id, name: s.name, customer: null, busy: 0, served: 0, idleSince: 0 }));
+  const st = { areaQ: 0, areaL: 0, maxQ: 0, sumResponse: 0, departures: 0, longStays: 0,
+               arrivals: 0, started: 0, sumWait: 0, waited: 0, sumIA: 0,
+               busyPeriods: 0, sumBusyPeriod: 0 };
+  let busyStart = null, done = false, note = '';
+
+  // Ties: departures first, then arrivals, then the stop event.
+  const rank = { D: 0, A: 1, E: 2 };
+  function schedule(ev) {
+    fel.push(ev);
+    fel.sort((a, b) => a.time - b.time || rank[a.type] - rank[b.type] || a.cust - b.cust);
+  }
+  function scheduleArrival(log) {
+    const ia = arrivalGen();
+    if (ia === null) { log.push('The interarrival list is used up, so no more arrivals are scheduled.'); return; }
+    const c = { id: nextId++, ia, arrive: round4(clock + ia), start: null, service: null, depart: null, server: null };
+    customers.push(c);
+    schedule({ type: 'A', time: c.arrive, cust: c.id });
+    log.push(`Schedule next arrival: C${c.id} at ${clock} + ${ia} = ${c.arrive}.`);
+  }
+  function startService(k, c, log) {
+    const s = servers[k], dur = serviceGen[k]();
+    if (dur === null) {
+      note = `${s.name}'s service-time list ran out, so the run stopped here.`;
+      log.push(note); done = true; return;
+    }
+    s.customer = c.id;
+    c.start = clock; c.service = dur; c.server = s.name;
+    st.started++;
+    const wait = round4(clock - c.arrive);
+    st.sumWait += wait;
+    if (wait > 0) st.waited++;
+    const end = round4(clock + dur);
+    schedule({ type: 'D', time: end, cust: c.id, server: k });
+    log.push(`${s.name} starts C${c.id}. Schedule departure at ${clock} + ${dur} = ${end}.`);
+  }
+  function chooseServer() {
+    const idle = servers.map((s, i) => i).filter(i => servers[i].customer === null);
+    if (!idle.length) return -1;
+    if (cfg.pick === 'random') return idle[Math.floor(pickRng() * idle.length)];
+    if (cfg.pick === 'longestIdle') idle.sort((a, b) => servers[a].idleSince - servers[b].idleSince || a - b);
+    return idle[0];
+  }
+  function advance(t) {
+    const dt = t - clock, busy = servers.filter(s => s.customer !== null).length;
+    st.areaQ += queue.length * dt;
+    st.areaL += (queue.length + busy) * dt;
+    servers.forEach(s => { if (s.customer !== null) s.busy += dt; });
+    clock = t;
+  }
+  function snapshot(event, log) {
+    snapshots.push({
+      clock, event, log, lq: queue.length,
+      servers: servers.map(s => ({ name: s.name, customer: s.customer, busy: round4(s.busy), served: s.served })),
+      fel: fel.map(e => ({ ...e })),
+      queue: queue.map(id => ({ id, arrive: customers[id - 1].arrive })),
+      stats: { ...st },
+    });
+  }
+
+  const first = [];
+  scheduleArrival(first);
+  if (byTime) { schedule({ type: 'E', time: stopValue, cust: 0 }); first.push(`Schedule the stop event E at time ${stopValue}.`); }
+  snapshot(null, ['Initialize: clock = 0, system empty, all statistics = 0.', ...first]);
+
+  while (!done && fel.length) {
+    const ev = fel.shift(), log = [];
+    advance(ev.time);
+    if (ev.type === 'E') {
+      log.push(`Stop event: the clock reached ${clock}. Statistics are final.`);
+      done = true;
+    } else if (ev.type === 'A') {
+      const c = customers[ev.cust - 1];
+      st.arrivals++; st.sumIA += c.ia;
+      log.push(`C${c.id} arrives.`);
+      const wasIdle = servers.every(s => s.customer === null);
+      if (wasIdle) busyStart = clock;
+      const k = chooseServer();
+      if (k >= 0) startService(k, c, log);
+      else {
+        queue.push(c.id);
+        st.maxQ = Math.max(st.maxQ, queue.length);
+        log.push(`All servers are busy, so C${c.id} joins the delayed list (LQ = ${queue.length}).`);
+      }
+      if (!done) scheduleArrival(log);
+    } else {
+      const k = ev.server, s = servers[k], c = customers[ev.cust - 1];
+      s.customer = null; s.served++; s.idleSince = clock;
+      c.depart = clock;
+      const response = round4(clock - c.arrive);
+      st.departures++; st.sumResponse += response;
+      if (response >= Number(cfg.threshold)) st.longStays++;
+      log.push(`C${c.id} departs from ${s.name}. Time in system = ${clock} − ${c.arrive} = ${response}.`);
+      if (queue.length) {
+        const id = cfg.discipline === 'LIFO' ? queue.pop() : queue.shift();
+        log.push(`Take C${id} off the delayed list (${cfg.discipline === 'LIFO' ? 'LIFO' : 'FIFO'}).`);
+        startService(k, customers[id - 1], log);
+      } else {
+        log.push(`The delayed list is empty, so ${s.name} becomes idle.`);
+        if (servers.every(x => x.customer === null)) {
+          st.busyPeriods++; st.sumBusyPeriod += clock - busyStart;
+          log.push(`The system is empty: a busy period of length ${round4(clock - busyStart)} ends.`);
+          busyStart = null;
+        }
+      }
+      if (!byTime && st.departures >= stopValue) { done = true; log.push(`${stopValue} customers have departed. Statistics are final.`); }
+    }
+    if (!done && (snapshots.length >= MAX_EVENTS || queue.length >= MAX_QUEUE)) {
+      note = `Run cut off at ${snapshots.length} events / queue length ${queue.length} to keep the page responsive.`;
+      log.push(note); done = true;
+    }
+    snapshot(ev, log);
+  }
+  return { snapshots, customers, note };
+}
+
+if (typeof module !== 'undefined') module.exports = { simulate };
+</script>
+<script>
+const APP = {
+  slug: 'single-server-queue', title: 'Single-Server Queue Simulator',
+  subtitle: 'A checkout counter, one event at a time: future event list, delayed list, state and statistics.',
+  servers: [{ id: 'server', name: 'Server', short: 'Busy' }],
+  presets: [
+    { name: 'Grocery checkout', arrival: { type: 'uniformInt', lo: 1, hi: 8 },
+      server: { type: 'table', text: '1:0.10, 2:0.20, 3:0.30, 4:0.25, 5:0.10, 6:0.05' },
+      stopType: 'time', stopValue: 60, seed: 381, threshold: 5 },
+    { name: 'M/M/1, ρ = 0.8, 1000 departures', arrival: { type: 'exponential', mean: 1 },
+      server: { type: 'exponential', mean: 0.8 }, stopType: 'departures', stopValue: 1000, seed: 381, threshold: 5 },
+    { name: 'Hand-traced example', arrival: { type: 'list', text: '0, 2, 4, 1, 2, 6' },
+      server: { type: 'list', text: '4, 2, 5, 4, 1, 5' }, stopType: 'time', stopValue: 25, seed: 1, threshold: 5 },
+  ],
+  help: "<ol>\n<li><b>Time advance:</b> remove the imminent event (first notice on the FEL) and move the clock to its time.</li>\n<li><b>Update statistics:</b> add the time that passed to busy time B and to the areas under LQ(t) and L(t).</li>\n<li><b>Arrival:</b> if a server is idle, start service and schedule the departure; otherwise put the customer on the delayed list. In both cases schedule the next arrival.</li>\n<li><b>Departure:</b> if the delayed list is not empty, move one customer into service and schedule that departure; otherwise the server becomes idle.</li>\n<li><b>Stop:</b> end at the stop event E, or after N departures.</li>\n</ol>\n<p>Event notices are written (type, time, customer). When two events share a time, departures are handled before arrivals, then E.\nThe delayed list holds only customers who are waiting, not the ones in service.</p>",
+};
+</script>
+<script>
+/* Shared interface. Each app defines APP before this script runs. */
+const $ = id => document.getElementById(id);
+const fmt = (x, d = 3) => Number.isFinite(x) ? String(Math.round(x * 10 ** d) / 10 ** d) : '–';
+let result = null, idx = 0, timer = null, usedCfg = null;
+
+const TYPES = { table: 'Probability table', exponential: 'Exponential', uniformInt: 'Uniform (whole numbers)',
+  uniform: 'Uniform (continuous)', constant: 'Constant', list: 'My own list (hand simulation)' };
+
+function distField(key, title) {
+  return `<div class="dist" data-key="${key}"><label for="${key}-type">${title}</label>
+   <select id="${key}-type">${Object.entries(TYPES).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
+   <input id="${key}-text" aria-label="${title} values">
+   <input id="${key}-mean" type="number" step="any" aria-label="${title} mean or value">
+   <div class="pair" id="${key}-range"><input id="${key}-lo" type="number" step="any" aria-label="minimum"><input id="${key}-hi" type="number" step="any" aria-label="maximum"></div></div>`;
+}
+function showInputs(key) {
+  const t = $(key + '-type').value;
+  $(key + '-text').hidden = !(t === 'table' || t === 'list');
+  $(key + '-mean').hidden = !(t === 'exponential' || t === 'constant');
+  $(key + '-range').style.display = t.startsWith('uniform') ? 'flex' : 'none';
+  $(key + '-text').placeholder = t === 'table' ? 'value:prob, value:prob' : 'e.g. 2, 4, 1, 1, 6';
+  $(key + '-mean').placeholder = t === 'exponential' ? 'mean' : 'value';
+}
+function setDist(key, spec) {
+  $(key + '-type').value = spec.type;
+  for (const f of ['text', 'mean', 'lo', 'hi']) $(key + '-' + f).value = spec[f] ?? '';
+  showInputs(key);
+}
+const getDist = key => Object.fromEntries(['type', 'text', 'mean', 'lo', 'hi'].map(f => [f, $(key + '-' + f).value]));
+const keys = () => ['arrival', ...APP.servers.map(s => s.id)];
+
+function build() {
+  document.body.innerHTML = `<main>
+  <h1>${APP.title}</h1><p class="sub">${APP.subtitle}</p>
+  <section class="card"><h2>Setup</h2>
+    <div class="row" style="margin:0 0 12px">${APP.presets.map((p, i) => `<button data-preset="${i}">${p.name}</button>`).join('')}</div>
+    <div class="fields">
+      ${distField('arrival', 'Interarrival time')}
+      ${APP.servers.map(s => distField(s.id, s.name + ' service time')).join('')}
+      ${APP.servers.length > 1
+        ? `<div><label for="pick">If both are idle</label><select id="pick"><option value="first">Able takes the call</option><option value="longestIdle">Longest idle takes it</option><option value="random">Choose at random</option></select></div>`
+        : `<div><label for="discipline">Queue discipline</label><select id="discipline"><option>FIFO</option><option>LIFO</option></select></div>`}
+      <div><label for="stopType">Stop rule</label><select id="stopType"><option value="time">At a clock time</option><option value="departures">After N departures</option></select></div>
+      <div><label for="stopValue">Stop time or N</label><input id="stopValue" type="number" step="any" min="0"></div>
+      <div><label for="seed">Random seed</label><input id="seed" type="number" step="1"></div>
+      <div><label for="threshold">Count stays of at least</label><input id="threshold" type="number" step="any"></div>
+    </div>
+    <div class="row"><button class="primary" id="run">Build simulation</button><span class="error" id="error" role="alert"></span></div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin:0">
+      <span class="clock" id="clock"></span>
+      <button id="first" title="Go to start">⏮</button><button id="prev">◀ Back</button>
+      <button class="primary" id="next">Step ▶</button><button id="play">Play</button><button id="last" title="Go to end">⏭</button>
+      <select id="speed" aria-label="Play speed"><option value="1200">Slow</option><option value="600" selected>Medium</option><option value="150">Fast</option></select>
+      <input type="range" id="slider" min="0" aria-label="Event number"><span id="counter"></span>
+    </div>
+    <h2 style="margin-top:14px">What just happened</h2><ul class="log" id="log"></ul>
+  </section>
+
+  <section class="card"><h2>System picture</h2><div class="stage"><div class="queue" id="queue"></div><div class="row" style="margin:0" id="serverBoxes"></div></div></section>
+
+  <div class="grid">
+    <section class="card"><h2>Future event list (FEL)</h2><div class="scroll" id="fel"></div></section>
+    <section class="card"><h2>Delayed list (waiting line)</h2><div class="scroll" id="dl"></div></section>
+    <section class="card"><h2>System state and cumulative statistics</h2><div class="scroll" id="state"></div></section>
+  </div>
+  <div class="grid">
+    <section class="card"><h2>Performance measures so far</h2><div class="scroll" id="measures"></div></section>
+    <section class="card"><h2>Queue length LQ(t) and server activity</h2><div id="chart"></div></section>
+  </div>
+
+  <section class="card"><h2>Simulation table</h2><div class="scroll" id="trace"></div>
+    <div class="row"><button id="csv">Download full table (CSV)</button><span class="sub" style="margin:0">Shows up to the latest 100 rows; the CSV has all of them.</span></div></section>
+  <section class="card"><h2>Customers</h2><div class="scroll" id="customers"></div></section>
+  <section class="card"><details><summary>How the algorithm works</summary>${APP.help}</details></section>
+  </main>`;
+
+  keys().forEach(k => $(k + '-type').addEventListener('change', () => showInputs(k)));
+  document.querySelectorAll('[data-preset]').forEach(b => b.onclick = () => applyPreset(APP.presets[b.dataset.preset]));
+  $('run').onclick = run;
+  $('first').onclick = () => go(0);
+  $('prev').onclick = () => go(idx - 1);
+  $('next').onclick = () => go(idx + 1);
+  $('last').onclick = () => go(Infinity);
+  $('play').onclick = () => timer ? stop() : play();
+  $('slider').oninput = e => go(+e.target.value);
+  $('csv').onclick = downloadCsv;
+}
+
+function applyPreset(p) {
+  keys().forEach(k => setDist(k, p[k]));
+  for (const f of ['stopType', 'stopValue', 'seed', 'threshold']) $(f).value = p[f];
+  run();
+}
+
+function run() {
+  stop();
+  const cfg = {
+    arrival: getDist('arrival'),
+    servers: APP.servers.map(s => ({ id: s.id, name: s.name, spec: getDist(s.id) })),
+    discipline: $('discipline')?.value ?? 'FIFO', pick: $('pick')?.value ?? 'first',
+    stopType: $('stopType').value, stopValue: $('stopValue').value, seed: $('seed').value, threshold: $('threshold').value,
+  };
+  try { result = simulate(cfg); }
+  catch (e) { $('error').textContent = e.message; return; }
+  usedCfg = cfg;
+  $('error').textContent = result.note;
+  $('slider').max = result.snapshots.length - 1;
+  go(0);
+}
+
+function stop() { clearInterval(timer); timer = null; if ($('play')) $('play').textContent = 'Play'; }
+function play() {
+  if (idx >= result.snapshots.length - 1) go(0);
+  $('play').textContent = 'Pause';
+  timer = setInterval(() => { go(idx + 1); if (idx >= result.snapshots.length - 1) stop(); }, +$('speed').value);
+}
+
+const table = (head, rows, empty, rowClass = () => '') => rows.length
+  ? `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r, i) =>
+      `<tr class="${rowClass(i)}">${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+  : `<p class="empty">${empty}</p>`;
+
+const eventName = e => !e ? 'Start' : e.type === 'A' ? 'Arrival' : e.type === 'D' ? 'Departure' : 'Stop';
+const notice = e => e.type === 'E' ? `(E, ${e.time})`
+  : `(${e.type}${e.type === 'D' && APP.servers.length > 1 ? e.server + 1 : ''}, ${e.time}, C${e.cust})`;
+
+function traceHead() {
+  return ['#', 'Clock', 'Event', 'LQ(t)', ...APP.servers.map(s => APP.servers.length > 1 ? `${s.name} LS(t)` : 'LS(t)'),
+    'Delayed list', 'Future event list', ...APP.servers.map(s => `B ${APP.servers.length > 1 ? s.name : ''}`),
+    'MQ', 'S', 'N_D', 'F'];
+}
+function traceRow(n) {
+  const s = result.snapshots[n];
+  const dl = s.queue.slice(0, 6).map(c => `(C${c.id}, ${c.arrive})`).join(' ') + (s.queue.length > 6 ? ` +${s.queue.length - 6}` : '');
+  return [n, s.clock, s.event ? `${eventName(s.event)}${s.event.cust ? ' C' + s.event.cust : ''}` : 'Start', s.lq,
+    ...s.servers.map(v => v.customer === null ? 0 : 1), dl || '—', s.fel.map(notice).join(' ') || '—',
+    ...s.servers.map(v => fmt(v.busy, 4)), s.stats.maxQ, fmt(s.stats.sumResponse, 4), s.stats.departures, s.stats.longStays];
+}
+
+function go(n) {
+  if (!result) return;
+  idx = Math.max(0, Math.min(result.snapshots.length - 1, n));
+  const s = result.snapshots[idx], st = s.stats, t = s.clock;
+  $('slider').value = idx;
+  $('counter').textContent = `Event ${idx} of ${result.snapshots.length - 1}`;
+  $('clock').textContent = `t = ${t}`;
+  $('log').innerHTML = s.log.map(l => `<li>${l}</li>`).join('');
+
+  const shown = s.queue.slice(0, 30);
+  $('queue').innerHTML = (shown.map(c => `<div class="dot">C${c.id}</div>`).join('') || '<span class="empty">No one waiting</span>')
+    + (s.queue.length > 30 ? `<span>+${s.queue.length - 30} more</span>` : '');
+  $('serverBoxes').innerHTML = s.servers.map(v => `<div class="server ${v.customer === null ? '' : 'busy'}"><b>${v.name}</b>${
+    v.customer === null ? '<div class="free">Idle</div>' : `<div class="dot">C${v.customer}</div>`}</div>`).join('');
+
+  $('fel').innerHTML = table(['Event notice', 'Type', 'Time', 'Customer'],
+    s.fel.map(e => [notice(e), eventName(e), e.time, e.cust ? 'C' + e.cust : '—']), 'No events scheduled.', i => i === 0 ? 'next' : '');
+  $('dl').innerHTML = table(['Position', 'Customer', 'Arrived at', 'Waited so far'],
+    s.queue.slice(0, 200).map((c, i) => [i + 1, 'C' + c.id, c.arrive, fmt(t - c.arrive, 4)]), 'The delayed list is empty.');
+
+  $('state').innerHTML = table(['Quantity', 'Value'], [
+    ['LQ(t), number waiting', s.lq],
+    ...s.servers.map(v => [`LS(t) ${v.name}`, v.customer === null ? 0 : 1]),
+    ...s.servers.map(v => [`B, busy time ${v.name}`, fmt(v.busy, 4)]),
+    ['MQ, maximum queue length', st.maxQ],
+    ['S, total time in system of departed', fmt(st.sumResponse, 4)],
+    ['N_D, departures', st.departures],
+    [`F, stays ≥ ${usedCfg.threshold}`, st.longStays],
+    ['Arrivals', st.arrivals],
+    ['∫LQ(t) dt', fmt(st.areaQ, 4)],
+    ['∫L(t) dt', fmt(st.areaL, 4)],
+  ], '');
+
+  const rows = [
+    ...s.servers.map(v => [`Utilization ${v.name} (B / t)`, fmt(v.busy / t)]),
+    ['Average queue length Lq', fmt(st.areaQ / t)],
+    ['Average number in system L', fmt(st.areaL / t)],
+    ['Average wait in queue (started service)', fmt(st.sumWait / st.started)],
+    ['Average time in system (S / N_D)', fmt(st.sumResponse / st.departures)],
+    ['Proportion who had to wait', fmt(st.waited / st.arrivals)],
+    [`Proportion with stay ≥ ${usedCfg.threshold}`, fmt(st.longStays / st.departures)],
+    ['Average interarrival time', fmt(st.sumIA / st.arrivals)],
+    ['Average busy period (completed)', fmt(st.sumBusyPeriod / st.busyPeriods)],
+    ['Completed busy periods', st.busyPeriods],
+    ...s.servers.map(v => [`Customers finished by ${v.name}`, v.served]),
+  ];
+  const th = theory();
+  $('measures').innerHTML = table(th ? ['Measure', 'Simulated', 'M/M/1 theory'] : ['Measure', 'Simulated'],
+    th ? rows.map(r => [...r, th[r[0]] ?? '']) : rows, '');
+
+  drawChart();
+  const from = Math.max(0, idx - 99), trace = [];
+  for (let i = from; i <= idx; i++) trace.push(traceRow(i));
+  $('trace').innerHTML = table(traceHead(), trace, '', i => i === trace.length - 1 ? 'current' : '');
+  $('trace').scrollTop = $('trace').scrollHeight;
+
+  const arrived = result.customers.slice(0, st.arrivals).slice(-100);
+  const upTo = (when, v) => when !== null && when <= t ? v : '—';
+  $('customers').innerHTML = table(['Customer', 'Interarrival', 'Arrival', 'Server', 'Service begins', 'Service time', 'Wait', 'Departure', 'In system'],
+    arrived.map(c => {
+      const started = c.start !== null && c.start <= t && s.queue.every(q => q.id !== c.id);
+      const left = c.depart !== null && c.depart <= t;
+      return ['C' + c.id, c.ia, c.arrive, started ? c.server : '—', upTo(started ? c.start : null, c.start), started ? c.service : '—',
+        started ? fmt(c.start - c.arrive, 4) : '—', left ? c.depart : '—', left ? fmt(c.depart - c.arrive, 4) : '—'];
+    }), 'No one has arrived yet.');
+}
+
+/* Steady-state M/M/1 values, shown only when they apply. */
+function theory() {
+  if (APP.servers.length !== 1) return null;
+  const a = usedCfg.arrival, b = usedCfg.servers[0].spec;
+  if (a.type !== 'exponential' || b.type !== 'exponential') return null;
+  const ia = +a.mean, es = +b.mean, rho = es / ia;
+  if (rho >= 1) return null;
+  const W = es / (1 - rho), fifoOnly = usedCfg.discipline === 'FIFO';
+  return {
+    [`Utilization ${APP.servers[0].name} (B / t)`]: fmt(rho),
+    'Average queue length Lq': fmt(rho * rho / (1 - rho)),
+    'Average number in system L': fmt(rho / (1 - rho)),
+    'Average wait in queue (started service)': fmt(rho * W),
+    'Average time in system (S / N_D)': fmt(W),
+    'Proportion who had to wait': fmt(rho),
+    [`Proportion with stay ≥ ${usedCfg.threshold}`]: fifoOnly ? fmt(Math.exp(-usedCfg.threshold / W)) : '',
+    'Average interarrival time': fmt(ia),
+    'Average busy period (completed)': fmt(W),
+  };
+}
+
+function drawChart() {
+  const W = 600, left = 34, right = 10, qh = 130, n = result.snapshots[idx];
+  const tmax = Math.max(n.clock, 1), qmax = Math.max(n.stats.maxQ, 1);
+  const x = t => left + (W - left - right) * t / tmax, y = q => 10 + qh * (1 - q / qmax);
+  let path = `M${x(0)},${y(0)}`;
+  const bars = APP.servers.map(() => []);
+  for (let i = 1; i <= idx; i++) {
+    const p = result.snapshots[i - 1], c = result.snapshots[i];
+    if (p.lq !== c.lq) path += `H${x(c.clock).toFixed(1)}V${y(c.lq).toFixed(1)}`;
+    p.servers.forEach((v, k) => {
+      if (v.customer !== null && c.clock > p.clock)
+        bars[k].push(`M${x(p.clock).toFixed(1)},${qh + 36 + k * 24}H${x(c.clock).toFixed(1)}v14H${x(p.clock).toFixed(1)}z`);
+    });
+  }
+  path += `H${x(n.clock)}`;
+  const h = qh + 40 + APP.servers.length * 24 + 18;
+  $('chart').innerHTML = `<svg viewBox="0 0 ${W} ${h}" role="img" aria-label="Queue length over time and server busy periods">
+    <line x1="${left}" y1="${y(0)}" x2="${W - right}" y2="${y(0)}" stroke="var(--line)"/>
+    <line x1="${left}" y1="${y(qmax)}" x2="${W - right}" y2="${y(qmax)}" stroke="var(--line)" stroke-dasharray="3 3"/>
+    <text x="4" y="${y(qmax) + 4}">${qmax}</text><text x="4" y="${y(0) + 4}">0</text>
+    <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+    ${APP.servers.map((s, k) => `<text x="0" y="${qh + 47 + k * 24}">${s.short}</text><path d="${bars[k].join('')}" fill="var(--${k ? 's2' : 'busy'})"/>`).join('')}
+    <text x="${left}" y="${h - 4}">0</text><text x="${W - right}" y="${h - 4}" text-anchor="end">t = ${n.clock}</text></svg>`;
+}
+
+function downloadCsv() {
+  const q = v => `"${String(v).replace(/"/g, '""')}"`;
+  const lines = [traceHead(), ...result.snapshots.map((s, i) => {
+    const row = traceRow(i);
+    row[4 + APP.servers.length] = s.queue.map(c => `(C${c.id}, ${c.arrive})`).join(' ');
+    return row;
+  })].map(r => r.map(q).join(','));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = APP.slug + '.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+build();
+applyPreset(APP.presets[0]);
+</script>
+</body>
+</html>
